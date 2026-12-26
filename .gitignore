@@ -1,0 +1,4 @@
+node_modules/
+.herenow/
+*.log
+.DS_Store

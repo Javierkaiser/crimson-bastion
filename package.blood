@@ -1,0 +1,5 @@
+Package {
+    name: "crimson"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["cb_new", "cb_step"] }
+}

@@ -1,0 +1,929 @@
+namespace crimson
+
+// ============================================================
+// Crimson Bastion — simulation core (compiled to WebAssembly)
+// Exports: cb_new, cb_step
+// The host (JS) owns rendering, input and audio. Every tick it
+// hands the previous state JSON back with a dt and a list of
+// actions, and receives the new state JSON, including the view
+// events produced during that tick.
+// ============================================================
+
+@derive(Copy)
+pub struct Pt {
+    x: f64,
+    y: f64,
+}
+
+fn waypoints() -> Vec<Pt> {
+    [
+        Pt { x: -40.0, y: 96.0 },
+        Pt { x: 288.0, y: 96.0 },
+        Pt { x: 288.0, y: 352.0 },
+        Pt { x: 96.0, y: 352.0 },
+        Pt { x: 96.0, y: 608.0 },
+        Pt { x: 480.0, y: 608.0 },
+        Pt { x: 480.0, y: 160.0 },
+        Pt { x: 864.0, y: 160.0 },
+        Pt { x: 864.0, y: 544.0 },
+        Pt { x: 1244.0, y: 544.0 },
+    ]
+}
+
+fn path_length() -> f64 {
+    let w = waypoints()
+    let acc: f64 = 0.0
+    let i: u64 = 0
+    while i + 1 < w.len() {
+        acc += std.f64.hypot(w[i + 1].x - w[i].x, w[i + 1].y - w[i].y)
+        i += 1
+    }
+    acc
+}
+
+fn pos_at(s: f64) -> Pt {
+    let w = waypoints()
+    let acc: f64 = 0.0
+    let i: u64 = 0
+    while i + 1 < w.len() {
+        let a = w[i]
+        let b = w[i + 1]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let seg = std.f64.hypot(dx, dy)
+        if s <= acc + seg || i + 2 == w.len() {
+            let tt = std.f64.clamp((s - acc) / seg, 0.0, 1.0)
+            return Pt { x: a.x + dx * tt, y: a.y + dy * tt }
+        }
+        acc += seg
+        i += 1
+    }
+    Pt { x: 0.0, y: 0.0 }
+}
+
+// ------------------------------------------------------------
+// Balance tables
+// ------------------------------------------------------------
+
+@derive(Copy, std.Json)
+pub struct Pad {
+    x: f64,
+    y: f64,
+}
+
+// 17 build pads. Coordinates are tile centres (64 px tiles).
+const PAD_COLS: [u64; 17] = [3, 5, 3, 2, 2, 3, 5, 6, 8, 8, 9, 11, 12, 14, 12, 15, 17]
+const PAD_ROWS: [u64; 17] = [2, 3, 4, 6, 8, 8, 8, 5, 6, 8, 3, 1, 4, 5, 7, 7, 9]
+
+fn pad_table() -> Vec<Pad> {
+    let v: Vec<Pad> = []
+    let i: u64 = 0
+    while i < 17 {
+        v.push(Pad { x: PAD_COLS[i].to_f64() * 64.0 + 32.0, y: PAD_ROWS[i].to_f64() * 64.0 + 32.0 })
+        i += 1
+    }
+    v
+}
+
+pub fn build_cost(kind: u64) -> u64 {
+    if kind == 1 {
+        70
+    } else if kind == 2 {
+        110
+    } else if kind == 3 {
+        90
+    } else {
+        130
+    }
+}
+
+pub fn upgrade_cost(kind: u64, lv: u64) -> u64 {
+    if kind == 1 {
+        if lv == 1 { 60 } else { 110 }
+    } else if kind == 2 {
+        if lv == 1 { 90 } else { 165 }
+    } else if kind == 3 {
+        if lv == 1 { 80 } else { 140 }
+    } else {
+        if lv == 1 { 105 } else { 185 }
+    }
+}
+
+@derive(Copy)
+pub struct Stat {
+    dmg: f64,
+    range: f64,
+    rate: f64,
+    splash: f64,
+    slow: f64,
+    chains: u64,
+}
+
+pub fn stats(kind: u64, lv: u64) -> Stat {
+    if kind == 1 {
+        if lv == 1 {
+            return Stat { dmg: 12.0, range: 152.0, rate: 1.55, splash: 0.0, slow: 0.0, chains: 0 }
+        }
+        if lv == 2 {
+            return Stat { dmg: 22.0, range: 172.0, rate: 1.85, splash: 0.0, slow: 0.0, chains: 0 }
+        }
+        return Stat { dmg: 38.0, range: 196.0, rate: 2.2, splash: 0.0, slow: 0.0, chains: 0 }
+    }
+    if kind == 2 {
+        if lv == 1 {
+            return Stat { dmg: 34.0, range: 216.0, rate: 0.5, splash: 60.0, slow: 0.0, chains: 0 }
+        }
+        if lv == 2 {
+            return Stat { dmg: 62.0, range: 240.0, rate: 0.55, splash: 76.0, slow: 0.0, chains: 0 }
+        }
+        return Stat { dmg: 105.0, range: 268.0, rate: 0.6, splash: 92.0, slow: 0.0, chains: 0 }
+    }
+    if kind == 3 {
+        if lv == 1 {
+            return Stat { dmg: 1.5, range: 120.0, rate: 4.0, splash: 0.0, slow: 0.30, chains: 0 }
+        }
+        if lv == 2 {
+            return Stat { dmg: 2.4, range: 140.0, rate: 4.0, splash: 0.0, slow: 0.42, chains: 0 }
+        }
+        return Stat { dmg: 3.8, range: 162.0, rate: 4.0, splash: 0.0, slow: 0.55, chains: 0 }
+    }
+    if lv == 1 {
+        return Stat { dmg: 24.0, range: 140.0, rate: 0.85, splash: 0.0, slow: 0.0, chains: 2 }
+    }
+    if lv == 2 {
+        return Stat { dmg: 42.0, range: 162.0, rate: 0.95, splash: 0.0, slow: 0.0, chains: 3 }
+    }
+    Stat { dmg: 72.0, range: 184.0, rate: 1.05, splash: 0.0, slow: 0.0, chains: 4 }
+}
+
+pub fn e_hp(kind: u64) -> f64 {
+    if kind == 1 {
+        42.0
+    } else if kind == 2 {
+        26.0
+    } else if kind == 3 {
+        150.0
+    } else if kind == 4 {
+        78.0
+    } else {
+        1100.0
+    }
+}
+
+pub fn e_speed(kind: u64) -> f64 {
+    if kind == 1 {
+        72.0
+    } else if kind == 2 {
+        132.0
+    } else if kind == 3 {
+        46.0
+    } else if kind == 4 {
+        84.0
+    } else {
+        34.0
+    }
+}
+
+pub fn e_gold(kind: u64) -> u64 {
+    if kind == 1 {
+        6
+    } else if kind == 2 {
+        7
+    } else if kind == 3 {
+        15
+    } else if kind == 4 {
+        13
+    } else {
+        140
+    }
+}
+
+pub fn e_leak(kind: u64) -> u64 {
+    if kind == 1 {
+        1
+    } else if kind == 2 {
+        1
+    } else if kind == 3 {
+        2
+    } else if kind == 4 {
+        1
+    } else {
+        6
+    }
+}
+
+// How much of a slow effect the enemy actually takes.
+pub fn e_resist(kind: u64) -> f64 {
+    if kind == 3 {
+        0.7
+    } else if kind == 4 {
+        0.4
+    } else if kind == 5 {
+        0.5
+    } else {
+        1.0
+    }
+}
+
+pub fn hp_mult(w: u64) -> f64 {
+    let x = (w - 1).to_f64()
+    1.0 + 0.13 * x + 0.010 * x * x
+}
+
+fn unit_cost(kind: u64) -> i64 {
+    if kind == 1 {
+        6
+    } else if kind == 2 {
+        7
+    } else if kind == 3 {
+        16
+    } else {
+        14
+    }
+}
+
+// ------------------------------------------------------------
+// State
+// ------------------------------------------------------------
+
+@derive(Copy, std.Json)
+pub struct Tower {
+    pad: u64,
+    x: f64,
+    y: f64,
+    kind: u64,
+    lv: u64,
+    cd: f64,
+    ang: f64,
+    spent: u64,
+}
+
+@derive(std.Json)
+pub struct Enemy {
+    id: u64,
+    k: u64,
+    s: f64,
+    x: f64,
+    y: f64,
+    hp: f64,
+    mhp: f64,
+    slow: f64,
+    slowt: f64,
+    boss: bool,
+}
+
+@derive(Copy, std.Json)
+pub struct Shell {
+    x: f64,
+    y: f64,
+    tx: f64,
+    ty: f64,
+    t: f64,
+    dur: f64,
+    dmg: f64,
+    r: f64,
+}
+
+@derive(Copy, std.Json)
+pub struct Spawn {
+    t: f64,
+    k: u64,
+    boss: bool,
+}
+
+// k: 1 shot, 2 mortar launch, 3 boom, 4 kill, 5 leak, 6 zap,
+// 7 wave start, 8 wave clear, 9 frost pulse, 10 build, 11 upgrade,
+// 12 sell, 13 defeat, 14 victory
+@derive(Copy, std.Json)
+pub struct Event {
+    k: u64,
+    x: f64,
+    y: f64,
+    x2: f64,
+    y2: f64,
+    a: f64,
+    b: f64,
+}
+
+@derive(std.Json)
+pub struct Game {
+    seed: u64,
+    rng: u64,
+    gold: i64,
+    lives: u64,
+    wave: u64,
+    waves: u64,
+    phase: u64,
+    prep: f64,
+    t: f64,
+    kills: u64,
+    earned: u64,
+    score: u64,
+    next_id: u64,
+    path_len: f64,
+    spawns: Vec<Spawn>,
+    enemies: Vec<Enemy>,
+    towers: Vec<Tower>,
+    shells: Vec<Shell>,
+    events: Vec<Event>,
+    pads: Vec<Pad>,
+}
+
+@derive(Copy, std.Json)
+pub struct Action {
+    a: u64,
+    p: u64,
+    k: u64,
+}
+
+@derive(std.Json)
+pub struct StepReq {
+    s: Game,
+    dt: f64,
+    a: Vec<Action>,
+}
+
+fn push_ev(mut g: Game, k: u64, x: f64, y: f64, x2: f64, y2: f64, a: f64, b: f64) {
+    g.events.push(Event { k: k, x: x, y: y, x2: x2, y2: y2, a: a, b: b })
+}
+
+fn next_rand(mut g: Game) -> u64 {
+    g.rng = std.rand.splitmix_mix(g.rng)
+    g.rng
+}
+
+pub fn new_game(seed: u64) -> Game {
+    let s = seed % 1000000007
+    Game {
+        seed: s,
+        rng: std.rand.splitmix_mix(s + 17),
+        gold: 260,
+        lives: 20,
+        wave: 0,
+        waves: 30,
+        phase: 0,
+        prep: 25.0,
+        t: 0.0,
+        kills: 0,
+        earned: 0,
+        score: 0,
+        next_id: 0,
+        path_len: path_length(),
+        spawns: [],
+        enemies: [],
+        towers: [],
+        shells: [],
+        events: [],
+        pads: pad_table(),
+    }
+}
+
+pub fn wave_units(mut g: Game, w: u64) -> Vec<u64> {
+    let units: Vec<u64> = []
+    let budget: i64 = 45 + 22 * w.to_i64() + (12 * w.to_i64() * w.to_i64()) / 10
+    let cap: u64 = 26 + 3 * w
+    while budget > 5 && units.len() < cap {
+        let roll = next_rand(mut g) % 100
+        let k: u64 = 1
+        if w >= 3 && roll < 34 {
+            k = 2
+        }
+        if w >= 6 && roll >= 34 && roll < 56 {
+            k = 3
+        }
+        if w >= 9 && roll >= 56 && roll < 76 {
+            k = 4
+        }
+        let cost = unit_cost(k)
+        if budget >= cost {
+            budget -= cost
+            units.push(k)
+        } else {
+            budget = 0
+        }
+    }
+    if w % 10 == 0 {
+        units.push(5)
+        if w == 30 {
+            units.push(5)
+        }
+    }
+    units
+}
+
+fn start_wave(mut g: Game) {
+    g.wave += 1
+    g.phase = 1
+    g.prep = 0.0
+    let units = wave_units(mut g, g.wave)
+    let gap = std.f64.max(0.32, 0.62 - 0.011 * g.wave.to_f64())
+    let at = g.t + 0.7
+    let i: u64 = 0
+    while i < units.len() {
+        let k = units[i]
+        if k == 5 {
+            at += 1.8
+            g.spawns.push(Spawn { t: at, k: 5, boss: true })
+            at += 0.5
+        } else {
+            g.spawns.push(Spawn { t: at, k: k, boss: false })
+            at += gap
+        }
+        i += 1
+    }
+    let w = g.wave
+    push_ev(mut g, 7, 0.0, 0.0, 0.0, 0.0, w.to_f64(), units.len().to_f64())
+}
+
+fn spawn_enemy(mut g: Game, k: u64, boss: bool) {
+    g.next_id += 1
+    let hp = e_hp(k) * hp_mult(g.wave)
+    g.enemies.push(Enemy {
+        id: g.next_id,
+        k: k,
+        s: 0.0,
+        x: -40.0,
+        y: 96.0,
+        hp: hp,
+        mhp: hp,
+        slow: 0.0,
+        slowt: 0.0,
+        boss: boss,
+    })
+}
+
+fn find_target(g: Game, tx: f64, ty: f64, range: f64) -> i64 {
+    let best: i64 = -1
+    let best_s: f64 = -1.0
+    let r2 = range * range
+    let j: u64 = 0
+    while j < g.enemies.len() {
+        let dx = g.enemies[j].x - tx
+        let dy = g.enemies[j].y - ty
+        if dx * dx + dy * dy <= r2 {
+            if g.enemies[j].s > best_s {
+                best_s = g.enemies[j].s
+                best = j.to_i64()
+            }
+        }
+        j += 1
+    }
+    best
+}
+
+fn nearest_other(g: Game, tx: f64, ty: f64, range: f64, skip: Vec<u64>) -> u64 {
+    let best: u64 = 0
+    let best_d: f64 = range * range
+    let r2 = range * range
+    let j: u64 = 0
+    while j < g.enemies.len() {
+        let id = g.enemies[j].id
+        if !skip.contains(id) {
+            let dx = g.enemies[j].x - tx
+            let dy = g.enemies[j].y - ty
+            let d2 = dx * dx + dy * dy
+            if d2 <= best_d && d2 <= r2 {
+                best_d = d2
+                best = id
+            }
+        }
+        j += 1
+    }
+    best
+}
+
+fn enemy_index(g: Game, id: u64) -> i64 {
+    let j: u64 = 0
+    while j < g.enemies.len() {
+        if g.enemies[j].id == id {
+            return j.to_i64()
+        }
+        j += 1
+    }
+    -1
+}
+
+fn fire_towers(mut g: Game, dt: f64) {
+    let i: u64 = 0
+    while i < g.towers.len() {
+        let k = g.towers[i].kind
+        let lv = g.towers[i].lv
+        let st = stats(k, lv)
+        let tx = g.towers[i].x
+        let ty = g.towers[i].y
+        g.towers[i].cd -= dt
+        if g.towers[i].cd <= 0.0 {
+            if k == 3 {
+                g.towers[i].cd = 1.0 / st.rate
+                let any = false
+                let j: u64 = 0
+                while j < g.enemies.len() {
+                    let dx = g.enemies[j].x - tx
+                    let dy = g.enemies[j].y - ty
+                    if dx * dx + dy * dy <= st.range * st.range {
+                        any = true
+                        g.enemies[j].hp -= st.dmg
+                        let ns = st.slow
+                        if ns > g.enemies[j].slow {
+                            g.enemies[j].slow = ns
+                        }
+                        g.enemies[j].slowt = 1.5
+                    }
+                    j += 1
+                }
+                if any {
+                    push_ev(mut g, 9, tx, ty, 0.0, 0.0, st.range, 0.0)
+                }
+            } else {
+                let ti = find_target(g, tx, ty, st.range)
+                if ti >= 0 {
+                    let idx = ti.to_u64()
+                    let ex = g.enemies[idx].x
+                    let ey = g.enemies[idx].y
+                    g.towers[i].ang = std.f64.atan2(ey - ty, ex - tx)
+                    if k == 1 {
+                        g.towers[i].cd = 1.0 / st.rate
+                        g.enemies[idx].hp -= st.dmg
+                        push_ev(mut g, 1, tx, ty, ex, ey, 1.0, 0.0)
+                    } else if k == 2 {
+                        g.towers[i].cd = 1.0 / st.rate
+                        let lead = g.enemies[idx].s + e_speed(g.enemies[idx].k) * 0.85
+                        let p = pos_at(lead)
+                        g.shells.push(Shell { x: tx, y: ty, tx: p.x, ty: p.y, t: 0.0, dur: 0.85, dmg: st.dmg, r: st.splash })
+                        push_ev(mut g, 2, tx, ty, p.x, p.y, st.splash, 0.0)
+                    } else {
+                        g.towers[i].cd = 1.0 / st.rate
+                        let hit: Vec<u64> = []
+                        let cx = tx
+                        let cy = ty
+                        let cur = g.enemies[idx].id
+                        let dmg = st.dmg
+                        let hop: u64 = 0
+                        while hop < st.chains {
+                            let hit_i = enemy_index(g, cur)
+                            if hit_i < 0 {
+                                hop = st.chains
+                            } else {
+                                let hx = hit_i.to_u64()
+                                g.enemies[hx].hp -= dmg
+                                push_ev(mut g, 6, cx, cy, g.enemies[hx].x, g.enemies[hx].y, 0.0, 0.0)
+                                cx = g.enemies[hx].x
+                                cy = g.enemies[hx].y
+                                hit.push(cur)
+                                dmg *= 0.68
+                                hop += 1
+                                if hop < st.chains {
+                                    let nid = nearest_other(g, cx, cy, 92.0, hit)
+                                    if nid == 0 {
+                                        hop = st.chains
+                                    } else {
+                                        cur = nid
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    g.towers[i].cd = 0.0
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn tick_shells(mut g: Game, dt: f64) {
+    let kept: Vec<Shell> = []
+    let i: u64 = 0
+    while i < g.shells.len() {
+        let sh = g.shells[i]
+        let nt = sh.t + dt
+        if nt >= sh.dur {
+            // explosion
+            let r2 = sh.r * sh.r
+            let j: u64 = 0
+            while j < g.enemies.len() {
+                let dx = g.enemies[j].x - sh.tx
+                let dy = g.enemies[j].y - sh.ty
+                let d2 = dx * dx + dy * dy
+                if d2 <= r2 {
+                    let d = std.f64.sqrt(d2)
+                    let mult: f64 = 1.0 - 0.5 * std.f64.min(1.0, d / sh.r)
+                    g.enemies[j].hp -= sh.dmg * mult
+                }
+                j += 1
+            }
+            push_ev(mut g, 3, sh.tx, sh.ty, 0.0, 0.0, sh.r, 0.0)
+        } else {
+            kept.push(Shell { x: sh.x, y: sh.y, tx: sh.tx, ty: sh.ty, t: nt, dur: sh.dur, dmg: sh.dmg, r: sh.r })
+        }
+        i += 1
+    }
+    g.shells = kept
+}
+
+fn move_enemies(mut g: Game, dt: f64) {
+    let i: u64 = 0
+    while i < g.enemies.len() {
+        g.enemies[i].slowt -= dt
+        if g.enemies[i].slowt <= 0.0 {
+            g.enemies[i].slow = 0.0
+        }
+        let mult: f64 = 1.0 - g.enemies[i].slow * e_resist(g.enemies[i].k)
+        g.enemies[i].s += e_speed(g.enemies[i].k) * mult * dt
+        let p = pos_at(g.enemies[i].s)
+        g.enemies[i].x = p.x
+        g.enemies[i].y = p.y
+        i += 1
+    }
+}
+
+fn resolve_dead(mut g: Game) {
+    let kept: Vec<Enemy> = []
+    let i: u64 = 0
+    while i < g.enemies.len() {
+        let e = g.enemies[i]
+        if e.hp <= 0.0 {
+            let gld = e_gold(e.k) + g.wave / 4
+            g.gold += gld.to_i64()
+            g.earned += gld
+            g.kills += 1
+            g.score += gld
+            let big = if e.boss { 1.0 } else { 0.0 }
+            push_ev(mut g, 4, e.x, e.y, 0.0, 0.0, gld.to_f64(), big)
+        } else if e.s >= g.path_len {
+            let lk = e_leak(e.k)
+            let left = if g.lives > lk { g.lives - lk } else { 0 }
+            g.lives = left
+            push_ev(mut g, 5, e.x, e.y, 0.0, 0.0, lk.to_f64(), 0.0)
+        } else {
+            kept.push(e)
+        }
+        i += 1
+    }
+    g.enemies = kept
+}
+
+fn apply_action(mut g: Game, act: Action) {
+    if act.a == 1 {
+        let pad = act.p
+        let kind = act.k
+        if pad < g.pads.len() && kind >= 1 && kind <= 4 {
+            let cost = build_cost(kind)
+            let free = true
+            let i: u64 = 0
+            while i < g.towers.len() {
+                if g.towers[i].pad == pad {
+                    free = false
+                }
+                i += 1
+            }
+            if free && g.gold >= cost.to_i64() {
+                g.gold -= cost.to_i64()
+                let px = g.pads[pad].x
+                let py = g.pads[pad].y
+                g.towers.push(Tower { pad: pad, x: px, y: py, kind: kind, lv: 1, cd: 0.4, ang: -1.5708, spent: cost })
+                push_ev(mut g, 10, px, py, 0.0, 0.0, kind.to_f64(), 0.0)
+            }
+        }
+    } else if act.a == 2 {
+        let i: u64 = 0
+        while i < g.towers.len() {
+            if g.towers[i].pad == act.p {
+                if g.towers[i].lv < 3 {
+                    let c = upgrade_cost(g.towers[i].kind, g.towers[i].lv)
+                    if g.gold >= c.to_i64() {
+                        g.gold -= c.to_i64()
+                        g.towers[i].lv += 1
+                        g.towers[i].spent += c
+                        let lv = g.towers[i].lv
+                        let tx = g.towers[i].x
+                        let ty = g.towers[i].y
+                        push_ev(mut g, 11, tx, ty, 0.0, 0.0, lv.to_f64(), 0.0)
+                    }
+                }
+                i = g.towers.len()
+            } else {
+                i += 1
+            }
+        }
+    } else if act.a == 3 {
+        let kept: Vec<Tower> = []
+        let i: u64 = 0
+        while i < g.towers.len() {
+            if g.towers[i].pad == act.p {
+                let refund = (g.towers[i].spent * 7) / 10
+                g.gold += refund.to_i64()
+                push_ev(mut g, 12, g.towers[i].x, g.towers[i].y, 0.0, 0.0, refund.to_f64(), 0.0)
+            } else {
+                kept.push(g.towers[i])
+            }
+            i += 1
+        }
+        g.towers = kept
+    } else if act.a == 4 {
+        if g.phase == 0 {
+            start_wave(mut g)
+        }
+    }
+}
+
+fn step(mut g: Game, dt: f64) {
+    g.t += dt
+    if g.phase == 0 {
+        g.prep -= dt
+        if g.prep <= 0.0 {
+            start_wave(mut g)
+        }
+    }
+    if g.phase == 1 {
+        // spawn due units
+        let i: u64 = 0
+        while i < g.spawns.len() {
+            if g.spawns[i].t <= g.t {
+                let k = g.spawns[i].k
+                let boss = g.spawns[i].boss
+                g.spawns[i].t = 1e18
+                spawn_enemy(mut g, k, boss)
+            }
+            i += 1
+        }
+        let rest: Vec<Spawn> = []
+        let j: u64 = 0
+        while j < g.spawns.len() {
+            if g.spawns[j].t < 1e17 {
+                rest.push(g.spawns[j])
+            }
+            j += 1
+        }
+        g.spawns = rest
+
+        move_enemies(mut g, dt)
+        fire_towers(mut g, dt)
+        tick_shells(mut g, dt)
+        resolve_dead(mut g)
+
+        if g.lives == 0 {
+            g.phase = 2
+            push_ev(mut g, 13, 0.0, 0.0, 0.0, 0.0, g.wave.to_f64(), g.score.to_f64())
+        } else if g.spawns.is_empty() && g.enemies.is_empty() {
+            let w = g.wave
+            let bonus: u64 = 26 + 8 * w
+            g.gold += bonus.to_i64()
+            g.earned += bonus
+            g.score += 40 * w
+            push_ev(mut g, 8, 0.0, 0.0, 0.0, 0.0, w.to_f64(), bonus.to_f64())
+            if w >= g.waves {
+                g.phase = 3
+                push_ev(mut g, 14, 0.0, 0.0, 0.0, 0.0, g.score.to_f64(), 0.0)
+            } else {
+                g.phase = 0
+                g.prep = 9.0
+            }
+        }
+    }
+}
+
+fn write_out(mut out: [u8], s: str) -> i32 {
+    if s.len() > out.len() {
+        return -1
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        out[i] = s.byte(i)
+        i += 1
+    }
+    s.len().to_i32()
+}
+
+@export("cb_new")
+pub fn cb_new(input: [u8], mut out: [u8]) -> i32 {
+    let seed: u64 = 1
+    if input.len() > 0 {
+        let txt = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -2 }
+        seed = std.num.parse_u64(txt) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
+    }
+    let g = new_game(seed)
+    write_out(mut out, std.json.encode(g))
+}
+
+@export("cb_step")
+pub fn cb_step(input: [u8], mut out: [u8]) -> i32 {
+    let text = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return -2 }
+    let req = std.json.decode<StepReq>(text) catch { std.json.Bad { .. } => return -3 }
+    let dt = std.f64.clamp(req.dt, 0.0, 0.1)
+    let acts = req.a
+    let g = req.s
+    g.events = []
+    let i: u64 = 0
+    while i < acts.len() {
+        apply_action(mut g, acts[i])
+        i += 1
+    }
+    step(mut g, dt)
+    write_out(mut out, std.json.encode(g))
+}
+
+// ------------------------------------------------------------
+// Tests
+// ------------------------------------------------------------
+
+test "path length" {
+    assert std.f64.abs(path_length() - 3012.0) < 0.01
+    let p = pos_at(0.0)
+    assert std.f64.abs(p.x + 40.0) < 0.01
+    let q = pos_at(path_length())
+    assert std.f64.abs(q.x - 1244.0) < 0.01
+}
+
+test "pads sit on distinct tiles" {
+    let pads = pad_table()
+    assert pads.len() == 17
+    assert pads[0].x == 224.0
+    assert pads[0].y == 160.0
+}
+
+test "stats grow with level" {
+    let a1 = stats(1, 1)
+    let a3 = stats(1, 3)
+    assert a3.dmg > a1.dmg
+    assert a3.range > a1.range
+    let f1 = stats(3, 1)
+    assert f1.slow > 0.0
+}
+
+test "building and upgrading cost gold" {
+    let g = new_game(7)
+    let start = g.gold
+    apply_action(mut g, Action { a: 1, p: 0, k: 1 })
+    assert g.towers.len() == 1
+    assert g.gold == start - 70
+    apply_action(mut g, Action { a: 1, p: 0, k: 2 })
+    assert g.towers.len() == 1
+    assert g.gold == start - 70
+    apply_action(mut g, Action { a: 2, p: 0, k: 0 })
+    assert g.towers[0].lv == 2
+    assert g.gold == start - 70 - 60
+    apply_action(mut g, Action { a: 3, p: 0, k: 0 })
+    assert g.towers.len() == 0
+    assert g.gold == start - 130 + 91
+}
+
+test "waves grow and bosses appear every ten" {
+    let g = new_game(11)
+    let w1 = wave_units(mut g, 1)
+    assert w1.len() > 0
+    assert w1.contains(5) == false
+    let w10 = wave_units(mut g, 10)
+    assert w10.contains(5)
+    let w20 = wave_units(mut g, 20)
+    assert w20.len() > w1.len()
+    let w30 = wave_units(mut g, 30)
+    assert w30.len() > w20.len()
+}
+
+test "a wave starts, spawns and is cleaned up" {
+    let g = new_game(3)
+    apply_action(mut g, Action { a: 1, p: 0, k: 1 })
+    apply_action(mut g, Action { a: 1, p: 2, k: 1 })
+    apply_action(mut g, Action { a: 1, p: 4, k: 1 })
+    apply_action(mut g, Action { a: 4, p: 0, k: 0 })
+    assert g.wave == 1
+    assert g.phase == 1
+    let seen: u64 = 0
+    let t0 = g.t
+    while g.t - t0 < 40.0 {
+        step(mut g, 0.05)
+        if g.enemies.len() > seen { seen = g.enemies.len() }
+    }
+    assert seen > 0
+    assert g.kills > 0
+    assert g.gold > 260 - 210
+}
+
+test "leaks cost lives" {
+    let g = new_game(5)
+    apply_action(mut g, Action { a: 4, p: 0, k: 0 })
+    // no towers: everything leaks
+    let l0 = g.lives
+    while g.t < 900.0 && g.phase != 2 {
+        step(mut g, 0.05)
+    }
+    assert g.lives < l0
+    assert g.phase == 2
+}
+
+test "state round-trips through json" {
+    let g = new_game(9)
+    apply_action(mut g, Action { a: 4, p: 0, k: 0 })
+    let i: u64 = 0
+    while i < 200 {
+        step(mut g, 0.05)
+        i += 1
+    }
+    let enc = std.json.encode(g)
+    let back = std.json.decode<Game>(enc)?
+    assert back.wave == g.wave
+    assert back.enemies.len() == g.enemies.len()
+    assert back.t == g.t
+}
